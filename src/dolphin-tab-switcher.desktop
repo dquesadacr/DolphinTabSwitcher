@@ -1,0 +1,10 @@
+[Desktop Entry]
+Name=Dolphin Tab Switcher
+Comment=Show a rofi popup of all open Dolphin tabs and switch to the selected one
+Exec=%%EXEC%%
+Icon=system-file-manager
+Type=Application
+NoDisplay=true
+Categories=Utility;FileManager;
+Keywords=dolphin;tab;switch;navigate;
+X-KDE-SubstituteUID=false

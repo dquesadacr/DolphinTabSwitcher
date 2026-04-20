@@ -1,0 +1,13 @@
+# Auto-generated rofi theme (recreated on each run)
+*.rasi
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+
+# Editor / OS junk
+.DS_Store
+*~
+*.swp
+*.bak

@@ -1,0 +1,1165 @@
+#!/usr/bin/env python3
+"""
+dolphin-tab-switcher — rofi-based Dolphin tab switcher.
+
+Reads ALL open Dolphin session files, extracts tab URLs from every window,
+shows a single rofi dmenu popup, and switches the running Dolphin instance
+to the selected tab via D-Bus.
+
+Usage:
+  dolphin-tab-switcher           Show the tab-switcher popup
+  dolphin-tab-switcher --dedup   Close all duplicate tabs (keep first occurrence)
+
+Keyboard shortcuts in the popup (configurable in ~/.config/dolphin-tab-switcher.conf):
+  ↵               Switch to selected tab  |  type path + ↵ = open in new tab
+  shift+↵         Toggle multi-select on current item (then press a key to act on all)
+  delete          Close selected/multi-selected tab(s) (saved to history)
+  ctrl+d          Deduplicate tabs (pinned tabs are protected)
+  ctrl+r          Browse recently closed tabs
+  alt+p           Toggle pin on selected/multi-selected tab(s) (pinned = immune to dedup)
+  escape          Cancel
+
+Duplicate tabs are tagged [DUP].  Pinned tabs are marked \U0001f4cc.
+When multiple Dolphin windows are open all their tabs appear in one list, each
+prefixed with [W1], [W2], … so you can identify which window they belong to.
+"""
+
+import argparse
+import datetime
+import os
+import re
+import struct
+import subprocess
+import sys
+import time
+from collections import Counter
+from pathlib import Path
+from urllib.parse import unquote
+
+# ── Constants ───────────────────────────────────────────────────────────────
+SESSION_FILE  = Path.home() / ".config/session/dolphin_dolphin_dolphin"
+HOME          = str(Path.home())
+QDBUS         = "qdbus6"
+ROFI_THEME    = Path.home() / ".local/share/rofi/themes/kde-dolphin.rasi"
+KDEGLOBALS    = Path.home() / ".config/kdeglobals"
+CONFIG_FILE   = Path.home() / ".config/dolphin-tab-switcher.conf"
+HISTORY_FILE  = Path.home() / ".local/share/dolphin-tab-switcher/history.txt"
+PINNED_FILE   = Path.home() / ".local/share/dolphin-tab-switcher/pinned.txt"
+MAX_HISTORY   = 20
+
+# ── Runtime config ──────────────────────────────────────────────────────────
+
+def load_config() -> dict:
+    """Read ~/.config/dolphin-tab-switcher.conf. Missing keys fall back to defaults."""
+    cfg: dict = {
+        "KEY_CLOSE":   "Delete",
+        "KEY_DEDUP":   "ctrl+d",
+        "KEY_HISTORY": "ctrl+r",
+        "KEY_PIN":     "alt+p",
+        "KEY_OPEN":    "alt+Return",
+    }
+    migrate_pinned: set = set()
+    if CONFIG_FILE.exists():
+        clean_lines = []
+        for raw in CONFIG_FILE.read_text(encoding="utf-8").splitlines():
+            stripped = raw.strip()
+            if stripped and not stripped.startswith("#") and "=" in stripped:
+                k, _, v = stripped.partition("=")
+                k = k.strip(); v = v.strip()
+                if k == "PINNED_URLS":
+                    # Legacy key: migrate URLs to PINNED_FILE, then strip from config
+                    migrate_pinned = {u.strip() for u in v.split(",") if u.strip()}
+                    continue  # drop this line from config
+                else:
+                    cfg[k] = v
+            clean_lines.append(raw)
+        if migrate_pinned:
+            CONFIG_FILE.write_text("\n".join(clean_lines).rstrip("\n") + "\n",
+                                   encoding="utf-8")
+    if migrate_pinned:
+        save_pinned(load_pinned() | migrate_pinned)
+    return cfg
+
+
+def load_pinned() -> set:
+    """Read pinned URLs from PINNED_FILE (one URL per line)."""
+    if not PINNED_FILE.exists():
+        return set()
+    return {u.strip() for u in PINNED_FILE.read_text(encoding="utf-8").splitlines() if u.strip()}
+
+
+# ── KConfig / QDataStream helpers ───────────────────────────────────────────
+
+def kconfig_decode(s: str) -> bytes:
+    """Decode a KConfig binary-escaped string back to raw bytes."""
+    out = bytearray()
+    i = 0
+    while i < len(s):
+        if s[i] == "\\" and i + 1 < len(s):
+            nxt = s[i + 1]
+            if nxt == "\\":
+                out.append(0x5C); i += 2
+            elif nxt == "x" and i + 3 < len(s):
+                out.append(int(s[i + 2 : i + 4], 16)); i += 4
+            elif nxt == "n":
+                out.append(0x0A); i += 2
+            elif nxt == "t":
+                out.append(0x09); i += 2
+            else:
+                out.append(ord(s[i])); i += 1
+        else:
+            out.append(ord(s[i])); i += 1
+    return bytes(out)
+
+
+def read_qurl(data: bytes, pos: int) -> tuple:
+    """Read a QUrl (QByteArray of UTF-8) from a QDataStream buffer."""
+    if pos + 4 > len(data):
+        return "", pos
+    size = struct.unpack_from(">I", data, pos)[0]
+    pos += 4
+    if size == 0xFFFFFFFF or size == 0:
+        return "", pos
+    if pos + size > len(data):
+        return "", pos
+    return data[pos : pos + size].decode("utf-8", errors="replace"), pos + size
+
+
+# ── Session-file parser ──────────────────────────────────────────────────────
+
+def parse_session(path: Path) -> tuple:
+    """
+    Parse the Dolphin autosave session file.
+    Returns (active_index, tabs) where each tab dict has:
+        index, primary_url, is_split, is_active
+    """
+    text = path.read_text(encoding="latin-1")
+
+    tab_count  = 0
+    active_idx = 0
+    tab_raw: dict = {}
+
+    for line in text.splitlines():
+        if m := re.match(r"^Tab Count\s*=\s*(\d+)", line):
+            tab_count = int(m.group(1))
+        elif m := re.match(r"^Active Tab Index\s*=\s*(\d+)", line):
+            active_idx = int(m.group(1))
+        elif m := re.match(r"^Tab Data (\d+)\s*=\s*(.*)", line):
+            tab_raw[int(m.group(1))] = m.group(2)
+
+    tabs = []
+    for i in range(tab_count):
+        raw = tab_raw.get(i)
+        if raw is None:
+            continue
+        data = kconfig_decode(raw)
+        if len(data) < 9:
+            continue
+        version = struct.unpack_from(">I", data, 0)[0]
+        if version not in (2, 3):
+            continue
+        is_split    = bool(data[4])
+        primary_url, _ = read_qurl(data, 5)
+        if not primary_url:
+            continue
+        tabs.append({
+            "index":       i,
+            "primary_url": primary_url,
+            "is_split":    is_split,
+            "is_active":   (i == active_idx),
+        })
+
+    return active_idx, tabs
+
+
+# ── URL display helper ───────────────────────────────────────────────────────
+
+def fmt_url(url: str) -> str:
+    """Return a short human-readable representation of a URL."""
+    url = unquote(url)
+    if url.startswith("file:///"):
+        path = url[7:]
+        path = path.replace(HOME, "~", 1)
+        return path
+    if m := re.match(r"^sftp://[^@]*@([^:/]+)(?::\d+)?(/.*)?$", url):
+        return f"{m.group(1)}:{m.group(2) or '/'}"
+    if m := re.match(r"^ssh://[^@]*@([^:/]+)(?::\d+)?(/.*)?$", url):
+        return f"{m.group(1)}:{m.group(2) or '/'}"
+    return url
+
+
+# ── KDE color-scheme reader ──────────────────────────────────────────────────
+
+def _read_kdeglobals() -> dict:
+    """Parse ~/.config/kdeglobals into {group: {key: value}}."""
+    result: dict = {}
+    current_group = ""
+    if not KDEGLOBALS.exists():
+        return result
+    for line in KDEGLOBALS.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = line.strip()
+        if line.startswith("[") and line.endswith("]"):
+            current_group = line[1:-1]
+            result.setdefault(current_group, {})
+        elif "=" in line and current_group:
+            k, _, v = line.partition("=")
+            result[current_group][k.strip()] = v.strip()
+    return result
+
+
+def _csv_to_hex(csv: str, fallback: str = "#ffffff") -> str:
+    """Convert 'R,G,B' or 'R,G,B,A' CSV → '#RRGGBB'."""
+    try:
+        r, g, b = (int(x) for x in csv.split(",")[:3])
+        return f"#{r:02X}{g:02X}{b:02X}"
+    except Exception:
+        return fallback
+
+
+def _parse_kde_font(font_str: str) -> tuple:
+    """Parse 'Noto Sans,12,-1,...' → (family, size_pt)."""
+    parts = font_str.split(",")
+    family = parts[0].strip() if parts else "Sans"
+    try:
+        size = int(parts[1]) if len(parts) > 1 else 11
+    except ValueError:
+        size = 11
+    return family, size
+
+
+def generate_kde_rofi_theme() -> Path:
+    """
+    Read KDE color scheme from kdeglobals and write a matching rofi .rasi
+    theme at ROFI_THEME.  Returns the path to the theme file.
+    """
+    cfg = _read_kdeglobals()
+
+    def get(group, key, fallback="255,255,255"):
+        return cfg.get(group, {}).get(key, fallback)
+
+    bg          = _csv_to_hex(get("Colors:Window",    "BackgroundNormal",    "239,240,241"), "#EFF0F1")
+    bg_alt      = _csv_to_hex(get("Colors:Window",    "BackgroundAlternate", "248,248,248"), "#F8F8F8")
+    fg          = _csv_to_hex(get("Colors:Window",    "ForegroundNormal",    "30,36,49"),    "#1E2431")
+    fg_inactive = _csv_to_hex(get("Colors:Window",    "ForegroundInactive",  "112,125,138"), "#707D8A")
+    sel_bg      = _csv_to_hex(get("Colors:Selection", "BackgroundNormal",    "95,182,245"),  "#5FB6F5")
+    sel_fg      = _csv_to_hex(get("Colors:Selection", "ForegroundNormal",    "0,0,0"),       "#000000")
+    border      = _csv_to_hex(get("Colors:Window",    "DecorationFocus",     "29,153,243"),  "#1D99F3")
+    btn_bg      = _csv_to_hex(get("Colors:Button",    "BackgroundNormal",    "239,240,241"), "#EFF0F1")
+
+    font_str        = cfg.get("General", {}).get("font", "Noto Sans,11")
+    family, size    = _parse_kde_font(font_str)
+    small           = max(size - 1, 9)
+
+    ROFI_THEME.parent.mkdir(parents=True, exist_ok=True)
+    rasi = f"""/**
+ * kde-dolphin.rasi — auto-generated from ~/.config/kdeglobals
+ */
+
+* {{
+    background-color: transparent;
+    text-color:       {fg};
+    font:             "{family} {size}";
+}}
+
+window {{
+    background-color: {bg};
+    border:           2px solid;
+    border-color:     {border};
+    border-radius:    8px;
+    width:            65%;
+    padding:          0px;
+}}
+
+mainbox {{
+    background-color: {bg};
+    children:         [ inputbar, message, listview ];
+    spacing:          0px;
+    padding:          0px;
+}}
+
+inputbar {{
+    background-color: {btn_bg};
+    border-radius:    8px 8px 0px 0px;
+    padding:          8px 12px;
+    spacing:          8px;
+    children:         [ prompt, entry ];
+}}
+
+prompt {{
+    background-color: transparent;
+    text-color:       {fg};
+    font:             "{family} Bold {size}";
+}}
+
+entry {{
+    background-color: transparent;
+    text-color:       {fg};
+    placeholder:      "type to filter…";
+    placeholder-color: {fg_inactive};
+}}
+
+message {{
+    background-color: {bg_alt};
+    border:           0px 0px 1px 0px solid;
+    border-color:     {border};
+    padding:          4px 14px;
+}}
+
+textbox {{
+    background-color: transparent;
+    text-color:       {fg_inactive};
+    font:             "{family} {small}";
+}}
+
+listview {{
+    background-color: {bg};
+    lines:            22;
+    scrollbar:        true;
+    padding:          4px 0px;
+    fixed-height:     false;
+    border:           0px;
+}}
+
+scrollbar {{
+    background-color: {bg_alt};
+    handle-color:     {border};
+    handle-width:     5px;
+    border-radius:    3px;
+    width:            8px;
+}}
+
+element {{
+    background-color: transparent;
+    padding:          5px 14px;
+    border-radius:    4px;
+    children:         [ element-text ];
+}}
+
+element selected {{
+    background-color: {sel_bg};
+    text-color:       {sel_fg};
+}}
+
+element-text {{
+    background-color: transparent;
+    text-color:       inherit;
+    highlight:        bold;
+}}
+"""
+    ROFI_THEME.write_text(rasi, encoding="utf-8")
+    return ROFI_THEME
+
+
+# ── D-Bus helpers ────────────────────────────────────────────────────────────
+
+def find_all_dolphin_services() -> list:
+    """Return D-Bus service names for all running Dolphin instances."""
+    try:
+        r = subprocess.run([QDBUS], capture_output=True, text=True, timeout=5)
+        return [
+            s.strip() for s in r.stdout.splitlines()
+            if re.match(r"\s*org\.kde\.dolphin-\d+", s)
+        ]
+    except Exception:
+        return []
+
+
+def find_dolphin_service() -> str | None:
+    """Return the D-Bus service name for the first running Dolphin instance."""
+    services = find_all_dolphin_services()
+    return services[0] if services else None
+
+
+def pick_window(services: list, theme_path: Path) -> str | None:
+    """
+    If only one Dolphin window is open, return its service.
+    If multiple are open, show a rofi picker and return the chosen service.
+    Returns None if the user cancels.
+    """
+    if len(services) == 1:
+        return services[0]
+
+    lines = []
+    for i, svc in enumerate(services, 1):
+        pid = svc.rsplit("-", 1)[-1]
+        try:
+            r = subprocess.run(
+                [QDBUS, svc, "/dolphin/Dolphin_1",
+                 "org.kde.dolphin.MainWindow.url"],
+                capture_output=True, text=True, timeout=2,
+            )
+            cur = fmt_url(r.stdout.strip()) if r.stdout.strip() else f"PID {pid}"
+        except Exception:
+            cur = f"PID {pid}"
+        lines.append(f"  Window {i}   {cur}")
+
+    result = subprocess.run(
+        [
+            "rofi", "-dmenu",
+            "-i",
+            "-format", "i",
+            "-no-custom",
+            "-p", "  Dolphin Window",
+            "-theme", str(theme_path),
+            "-mesg", f"  {len(services)} Dolphin windows open — pick one",
+        ],
+        input="\n".join(lines),
+        capture_output=True,
+        text=True,
+    )
+
+    if result.returncode == 0 and result.stdout.strip():
+        try:
+            idx = int(result.stdout.strip())
+            if 0 <= idx < len(services):
+                return services[idx]
+        except ValueError:
+            pass
+    return None
+
+
+def find_dolphin_path(service: str) -> str:
+    """Return the correct D-Bus object path for the Dolphin main window."""
+    try:
+        r = subprocess.run([QDBUS, service], capture_output=True, text=True, timeout=2)
+        for line in r.stdout.splitlines():
+            if re.match(r"\s*/dolphin/(Dolphin|MainWindow)_\d+\s*$", line):
+                return line.strip()
+    except Exception:
+        pass
+    return "/dolphin/Dolphin_1"
+
+
+def find_all_session_files() -> list:
+    """
+    Return all valid Dolphin session files from ~/.config/session/,
+    sorted newest-first (most recently active window first).
+    Lock files are excluded.
+    """
+    session_dir = Path.home() / ".config" / "session"
+    if not session_dir.exists():
+        return [SESSION_FILE] if SESSION_FILE.exists() else []
+    files = [
+        f for f in session_dir.iterdir()
+        if f.name.startswith("dolphin_")
+        and not f.name.endswith(".lock")
+        and f.is_file()
+    ]
+    files.sort(key=lambda f: f.stat().st_mtime, reverse=True)
+    return files if files else ([SESSION_FILE] if SESSION_FILE.exists() else [])
+
+
+def load_all_windows_tabs(pinned: set) -> tuple:
+    """
+    Parse every Dolphin session file and combine their tabs into one flat list.
+    Each tab dict gains a 'window_idx' key (0-based) identifying its source window.
+    Returns (all_tabs: list, n_windows: int).
+    """
+    session_files = find_all_session_files()
+    windows_tabs: list = []
+    for sf in session_files:
+        try:
+            _, tabs = parse_session(sf)
+        except Exception:
+            continue
+        if tabs:
+            windows_tabs.append(tabs)
+
+    if not windows_tabs:
+        return [], 0
+
+    all_tabs: list = []
+    for win_idx, tabs in enumerate(windows_tabs):
+        for tab in tabs:
+            t = dict(tab)
+            t["window_idx"] = win_idx
+            all_tabs.append(t)
+    return all_tabs, len(windows_tabs)
+
+
+def build_window_service_map(all_tabs: list, services: list) -> tuple:
+    """
+    Map each window_idx to the D-Bus (service, path) pair that owns it.
+
+    For each window we probe the first few of its tabs using isUrlOpen until
+    we get a positive match.  Session windows that could not be matched to any
+    live service get assigned a leftover service in order (best-effort).
+
+    Returns (mapping, unclaimed_services) where:
+      mapping            – {window_idx: (service, dbus_path) | None}
+      unclaimed_services – services not represented by any session window;
+                           callers should add synthetic entries for these.
+    """
+    # Group tabs by window
+    windows: dict = {}
+    for tab in all_tabs:
+        idx = tab.get("window_idx", 0)
+        windows.setdefault(idx, []).append(tab)
+
+    mapping: dict = {}
+    claimed: set = set()
+
+    # Pre-compute D-Bus paths once per service — avoids one subprocess call
+    # per (service × tab) combination, which is the main source of latency.
+    svc_path_cache = {svc: find_dolphin_path(svc) for svc in services}
+
+    for win_idx in sorted(windows):
+        win_tabs = windows[win_idx]
+        matched = None
+        for tab in win_tabs[:6]:   # probe at most 6 tabs per window
+            url = tab["primary_url"]
+            for svc in services:
+                if svc in claimed:
+                    continue
+                dpath = svc_path_cache[svc]
+                try:
+                    r = subprocess.run(
+                        [QDBUS, svc, dpath,
+                         "org.kde.dolphin.MainWindow.isUrlOpen", url],
+                        capture_output=True, text=True, timeout=2,
+                    )
+                    if r.stdout.strip().lower() == "true":
+                        matched = (svc, dpath)
+                        claimed.add(svc)
+                        break
+                except Exception:
+                    pass
+            if matched:
+                break
+        mapping[win_idx] = matched   # may be None if unresolved
+
+    # Assign leftover services to session windows that couldn't be matched
+    # (the user may have navigated away from all saved URLs in that window).
+    unclaimed = [s for s in services if s not in claimed]
+    for win_idx in sorted(windows):
+        if mapping.get(win_idx) is None and unclaimed:
+            svc = unclaimed.pop(0)
+            mapping[win_idx] = (svc, find_dolphin_path(svc))
+
+    # unclaimed now contains services with NO corresponding session window.
+    # Callers are responsible for creating synthetic entries for these.
+    return mapping, unclaimed
+
+
+def _service_label(service: str) -> str:
+    """
+    Return a short human-readable label for a Dolphin D-Bus service that has
+    no matching session file.  Uses xprop to read the X11 window title for the
+    process owning *service*, then strips the " — Dolphin" suffix.
+    Falls back to "Window (PID <pid>)" when xprop is unavailable.
+    """
+    pid = service.rsplit("-", 1)[-1]
+    try:
+        r = subprocess.run(
+            ["xprop", "-root", "_NET_CLIENT_LIST"],
+            capture_output=True, text=True, timeout=3,
+        )
+        for wid in re.findall(r"0x[0-9a-f]+", r.stdout):
+            r2 = subprocess.run(
+                ["xprop", "-id", wid, "_NET_WM_PID", "_NET_WM_NAME"],
+                capture_output=True, text=True, timeout=2,
+            )
+            m_pid = re.search(r"_NET_WM_PID[^=]*=\s*(\d+)", r2.stdout)
+            if m_pid and m_pid.group(1) == pid:
+                m_name = re.search(
+                    r'_NET_WM_NAME\(UTF8_STRING\)\s*=\s*"(.+?)"', r2.stdout
+                )
+                if m_name:
+                    label = re.sub(
+                        r"\s*[—\-–]\s*Dolphin\s*$", "", m_name.group(1)
+                    ).strip()
+                    return label or f"Window (PID {pid})"
+    except Exception:
+        pass
+    return f"Window (PID {pid})"
+
+
+def switch_to_url(service: str, path: str, url: str) -> None:
+    """Tell Dolphin to navigate to *url* (activates existing tab if present)."""
+    subprocess.run(
+        [
+            "dbus-send", "--session", "--print-reply",
+            f"--dest={service}",
+            path,
+            "org.kde.dolphin.MainWindow.openDirectories",
+            f"array:string:{url}",
+            "boolean:false",
+        ],
+        capture_output=True,
+    )
+    subprocess.run(
+        [QDBUS, service, path, "org.kde.dolphin.MainWindow.activateWindow", ""],
+        capture_output=True,
+    )
+
+
+def close_active_tab(service: str, path: str) -> None:
+    """Trigger the file_close action to close the currently active Dolphin tab."""
+    action_path = f"{path}/actions/file_close"
+    subprocess.run(
+        [QDBUS, service, action_path, "trigger"],
+        capture_output=True,
+    )
+
+
+def close_tab(service: str, path: str, url: str) -> None:
+    """Switch to the tab at *url* and then close it."""
+    switch_to_url(service, path, url)
+    time.sleep(0.4)  # give Dolphin time to activate the tab before closing
+    close_active_tab(service, path)
+
+def open_in_new_tab(service: str, path: str, url: str) -> None:
+    """Open *url* in a new Dolphin tab without closing existing ones."""
+    subprocess.run(
+        [
+            "dbus-send", "--session", "--print-reply",
+            f"--dest={service}",
+            path,
+            "org.kde.dolphin.MainWindow.openDirectories",
+            f"array:string:{url}",
+            "boolean:true",
+        ],
+        capture_output=True,
+    )
+    subprocess.run(
+        [QDBUS, service, path, "org.kde.dolphin.MainWindow.activateWindow", ""],
+        capture_output=True,
+    )
+
+# ── Deduplication ────────────────────────────────────────────────────────────
+
+def deduplicate_tabs(service: str, path: str, tabs: list, pinned: set | None = None) -> None:
+    """
+    Close all duplicate tabs keeping only the first occurrence of each URL.
+    Pinned tabs are never removed.  Closes duplicates in reverse order.
+    """
+    if pinned is None:
+        pinned = set()
+    seen: dict = {}
+    duplicates = []
+
+    for tab in tabs:
+        url = tab["primary_url"]
+        if url in pinned:
+            continue  # never remove pinned tabs
+        if url in seen:
+            duplicates.append(tab)
+        else:
+            seen[url] = tab
+
+    if not duplicates:
+        notify("Dolphin Tab Switcher", "No duplicate tabs found.")
+        return
+
+    duplicates.sort(key=lambda t: t["index"], reverse=True)
+    count = len(duplicates)
+
+    for tab in duplicates:
+        add_to_history(tab["primary_url"])
+        close_tab(service, path, tab["primary_url"])
+
+    notify(
+        "Dolphin Tab Switcher",
+        f"Closed {count} duplicate tab{'s' if count != 1 else ''}.",
+    )
+
+
+# ── History / pin helpers ────────────────────────────────────────────────────
+
+def add_to_history(url: str) -> None:
+    """Prepend *url* to the recently-closed history, keeping MAX_HISTORY entries."""
+    HISTORY_FILE.parent.mkdir(parents=True, exist_ok=True)
+    existing = (
+        HISTORY_FILE.read_text(encoding="utf-8").splitlines()
+        if HISTORY_FILE.exists()
+        else []
+    )
+    existing = [u for u in existing if u and u != url]  # deduplicate + strip blanks
+    existing.insert(0, url)
+    HISTORY_FILE.write_text("\n".join(existing[:MAX_HISTORY]) + "\n", encoding="utf-8")
+
+
+def show_history_rofi(theme_path: Path) -> str | None:
+    """
+    Show a rofi popup of recently closed tabs.
+    Returns the selected URL to reopen, or None if cancelled / empty.
+    """
+    if not HISTORY_FILE.exists():
+        return None
+    urls = [u for u in HISTORY_FILE.read_text(encoding="utf-8").splitlines() if u.strip()]
+    if not urls:
+        return None
+    lines = [f"  {i + 1:>3}.  {fmt_url(u)}" for i, u in enumerate(urls)]
+    result = subprocess.run(
+        [
+            "rofi", "-dmenu",
+            "-i",
+            "-format", "i",
+            "-no-custom",
+            "-p", "  Recent Tabs",
+            "-theme", str(theme_path),
+            "-mesg", "  recently closed tabs  \u00b7  \u21b5=reopen in new tab",
+        ],
+        input="\n".join(lines),
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode == 0 and result.stdout.strip():
+        try:
+            idx = int(result.stdout.strip())
+            if 0 <= idx < len(urls):
+                return urls[idx]
+        except ValueError:
+            pass
+    return None
+
+
+def save_pinned(pinned: set) -> None:
+    """Write pinned URLs to PINNED_FILE (one URL per line)."""
+    PINNED_FILE.parent.mkdir(parents=True, exist_ok=True)
+    content = "\n".join(sorted(pinned))
+    PINNED_FILE.write_text(content + ("\n" if pinned else ""), encoding="utf-8")
+
+
+# ── Rofi popup ───────────────────────────────────────────────────────────────
+
+def _fmt_key(k: str) -> str:
+    """Normalise a keybinding string for display: Return/Enter → ↵, all lowercase."""
+    k = re.sub(r"(?i)\b(return|enter)\b", "\u21b5", k)
+    return k.lower()
+
+
+def show_rofi(tabs: list, theme_path: Path, cfg: dict, n_windows: int = 1,
+             win_labels: dict | None = None) -> tuple:
+    """
+    Display a rofi dmenu listing all tabs.
+
+    When *n_windows* > 1 each entry is prefixed with "[W1]", "[W2]", etc.
+    so the user can tell at a glance which Dolphin window a tab belongs to.
+
+    Returns (action, data):
+        ('switch',   tab)        – Enter pressed on a list item
+        ('new_tab',  str)        – Enter pressed on typed custom text (open as new tab)
+        ('close',    [tab, …])   – KEY_CLOSE pressed (one or more selected tabs)
+        ('dedup',    None)       – KEY_DEDUP pressed
+        ('history',  None)       – KEY_HISTORY pressed
+        ('pin',      [tab, …])   – KEY_PIN pressed (toggle pin on selected tabs)
+        (None, None)             – cancelled
+    """
+    pinned    = cfg.get("PINNED_URLS", set())
+    url_count = Counter(
+        tab["primary_url"] for tab in tabs if tab.get("primary_url")
+    )
+
+    lines = []
+    for list_pos, tab in enumerate(tabs):
+        url = tab["primary_url"]
+        if n_windows > 1:
+            lbl     = (win_labels or {}).get(tab.get("window_idx", 0),
+                                             f"W{tab.get('window_idx', 0) + 1}")
+            win_pfx = f"[{lbl}] "
+        else:
+            win_pfx = ""
+
+        # Synthetic tabs (no session data) get a plain display line
+        if tab.get("_synthetic"):
+            marker  = "\u25b6" if tab.get("is_active") else " "
+            display = tab.get("_display") or url or "(unknown)"
+            lines.append(f"{win_pfx}{marker}  {list_pos + 1:>3}.  {display}")
+            continue
+
+        marker    = "\u25b6" if tab["is_active"] else " "
+        pin_tag   = " \U0001f4cc" if url in pinned else ""
+        split_tag = "  [split]" if tab["is_split"] else ""
+        dup_tag   = "  [DUP]" if url_count[url] > 1 else ""
+        display   = fmt_url(url)
+        lines.append(f"{win_pfx}{marker}  {list_pos + 1:>3}.  {display}{pin_tag}{split_tag}{dup_tag}")
+
+    key_close   = cfg["KEY_CLOSE"]
+    key_dedup   = cfg["KEY_DEDUP"]
+    key_history = cfg["KEY_HISTORY"]
+    key_pin     = cfg["KEY_PIN"]
+    key_open    = cfg["KEY_OPEN"]
+    n_real = sum(1 for t in tabs if not t.get("_synthetic"))
+    n_synth = len(tabs) - n_real
+    count_str = f"{n_real} tab{'s' if n_real != 1 else ''}"
+    if n_synth:
+        count_str += f" + {n_synth} unsaved"
+    mesg = (
+        f"  {count_str}  \u00b7  "
+        f"\u21b5=switch  \u00b7  {_fmt_key(key_close)}=close  \u00b7  {_fmt_key(key_dedup)}=dedup  \u00b7  "
+        f"{_fmt_key(key_history)}=history  \u00b7  {_fmt_key(key_pin)}=pin  \u00b7  {_fmt_key(key_open)}=open path  "
+        f"\u00b7  shift+\u21b5=multi-select"
+    )
+
+    # -format "f<TAB>i" outputs the filter text (what was typed) and the selected
+    # item index separated by a literal tab.  KEY_OPEN (kb-custom-5, rc=14) uses
+    # only the filter text, so the exact typed path is opened regardless of which
+    # list item is currently highlighted.
+    result = subprocess.run(
+        [
+            "rofi", "-dmenu",
+            "-multi-select",
+            "-i",
+            "-format", "f\ti",
+            "-p", "Dolphin Tabs",
+            "-theme", str(theme_path),
+            "-kb-remove-char-forward", "",
+            "-kb-custom-1", key_close,
+            "-kb-custom-2", key_dedup,
+            "-kb-custom-3", key_history,
+            "-kb-custom-4", key_pin,
+            "-kb-custom-5", key_open,
+            "-mesg", mesg,
+        ],
+        input="\n".join(lines),
+        capture_output=True,
+        text=True,
+    )
+
+    rc  = result.returncode
+    # With -multi-select, rofi outputs one "<filter>\t<index>\n" line per selected item.
+    # Single-highlight (no Shift+Enter) still produces one line.  We must NOT use
+    # .strip() because an empty filter produces "\t<index>\n" and stripping eats
+    # the leading tab, making partition("\t") fail to find the index.
+    raw_lines = [ln for ln in result.stdout.rstrip("\n").split("\n") if ln != ""]
+
+    filter_text = ""
+    sel_indices: list = []
+    for ln in raw_lines:
+        ft, _, idx_str = ln.partition("\t")
+        if not filter_text:
+            filter_text = ft
+        try:
+            idx = int(idx_str.strip())
+            if 0 <= idx < len(tabs):
+                sel_indices.append(idx)
+        except ValueError:
+            pass
+
+    sel_tabs = [tabs[i] for i in sel_indices]
+
+    if rc == 0:
+        if sel_tabs:
+            return "switch", sel_tabs[0]   # switch to first/only selected
+        elif filter_text:
+            return "new_tab", filter_text
+    elif rc == 1 and filter_text:
+        # Custom entry — nothing in the list matched
+        return "new_tab", filter_text
+    elif rc == 10:
+        if sel_tabs:
+            return "close", sel_tabs        # list (≥1 tab)
+    elif rc == 11:
+        return "dedup", None
+    elif rc == 12:
+        return "history", None
+    elif rc == 13:
+        if sel_tabs:
+            return "pin", sel_tabs          # list (≥1 tab)
+    elif rc == 14 and filter_text:
+        # KEY_OPEN: open exactly what was typed, ignoring any highlighted item
+        return "new_tab", filter_text
+
+    return None, None
+
+
+# ── Notifications ────────────────────────────────────────────────────────────
+
+def notify(title: str, body: str) -> None:
+    subprocess.run(
+        ["notify-send", "-a", "Dolphin Tab Switcher",
+         "-i", "system-file-manager", title, body],
+        capture_output=True,
+    )
+
+
+# ── Error logging ─────────────────────────────────────────────────────────────
+
+def _log_error(exc: Exception) -> None:
+    """Append a traceback to the error log file."""
+    import traceback
+    log_path = HISTORY_FILE.parent / "error.log"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    with log_path.open("a", encoding="utf-8") as fh:
+        fh.write(f"\n=== {datetime.datetime.now().isoformat()} ===\n")
+        fh.write(traceback.format_exc())
+
+
+# ── Main ─────────────────────────────────────────────────────────────────────
+
+def main() -> None:
+    """Entry point — wraps _main() with error logging."""
+    try:
+        _main()
+    except Exception as exc:  # noqa: BLE001
+        _log_error(exc)
+        try:
+            notify("Dolphin Tab Switcher", f"Unexpected error: {exc}")
+        except Exception:  # noqa: BLE001
+            pass
+        sys.exit(1)
+
+
+def _main() -> None:  # noqa: C901
+    parser = argparse.ArgumentParser(
+        description="Rofi-based Dolphin tab switcher",
+    )
+    parser.add_argument(
+        "--dedup",
+        action="store_true",
+        help="Close duplicate tabs, keeping the first occurrence of each URL.",
+    )
+    args, _ = parser.parse_known_args()   # KDE passes selected path as extra arg; ignore it
+
+    cfg = load_config()
+    cfg["PINNED_URLS"] = load_pinned()
+
+    # Load tabs from ALL session files found on disk.
+    all_tabs, _ = load_all_windows_tabs(cfg["PINNED_URLS"])
+
+    # Discover which Dolphin windows are actually running right now.
+    services = find_all_dolphin_services()
+    if not services:
+        notify("Dolphin Tab Switcher", "Dolphin does not appear to be running.")
+        sys.exit(1)
+
+    # When there are more session files than live services, the extras belong to
+    # windows that were closed since the last KDE session-save.  Discard them so
+    # they cannot steal a D-Bus service via an accidental isUrlOpen hit (which
+    # would cause only a handful of tabs to appear instead of the real window).
+    # Session files are sorted newest-first, so we keep the N most recent ones.
+    n_svcs = len(services)
+    all_tabs = [t for t in all_tabs if t.get("window_idx", 0) < n_svcs]
+
+    # Windows opened since the last KDE session-save have no session file; they
+    # will appear below as synthetic entries derived from their X11 window title.
+
+    # Match each session-file window to a live D-Bus service.
+    # Windows with no matching service are from already-closed Dolphin instances.
+    win_map, unclaimed_svcs = build_window_service_map(all_tabs, services)
+    active_wins: set = {idx for idx, pair in win_map.items() if pair is not None}
+
+    # Discard tabs that belong to closed windows.
+    all_tabs = [t for t in all_tabs if t.get("window_idx", 0) in active_wins]
+    if not all_tabs and not unclaimed_svcs:
+        notify("Dolphin Tab Switcher",
+               "Could not match any session file to a running Dolphin window.")
+        sys.exit(1)
+
+    # Renumber window_idx 0, 1, 2, … for the surviving windows.
+    sorted_active = sorted(active_wins)
+    remap = {old: new for new, old in enumerate(sorted_active)}
+    for t in all_tabs:
+        t["window_idx"] = remap[t["window_idx"]]
+    win_map = {remap[k]: v for k, v in win_map.items() if k in active_wins}
+    n_windows = len(sorted_active)
+
+    # Add synthetic "activate-only" entries for Dolphin windows that have no
+    # session file.  We show the current folder name from the X11 window title.
+    for svc in unclaimed_svcs:
+        label   = _service_label(svc)
+        dpath   = find_dolphin_path(svc)
+        win_idx = n_windows
+        all_tabs.append({
+            "index":      0,
+            "primary_url": "",
+            "is_split":   False,
+            "is_active":  True,
+            "window_idx": win_idx,
+            "_synthetic": True,
+            "_label":     label,
+            "_display":   f"{label}  (no tab data)",
+        })
+        win_map[win_idx] = (svc, dpath)
+        n_windows += 1
+
+    # Build a short per-window label for the rofi prefix.
+    # Use the PID from the D-Bus service name — always unique and short.
+    win_labels: dict = {}
+    for w_idx in range(n_windows):
+        pair = win_map.get(w_idx)
+        if pair:
+            win_labels[w_idx] = f"PID {pair[0].rsplit('-', 1)[-1]}"  # e.g. "PID 3359"
+        else:
+            win_labels[w_idx] = f"W{w_idx + 1}"
+
+    theme_path = generate_kde_rofi_theme()
+
+    # ── Dedup mode ──────────────────────────────────────────────────────
+    if args.dedup:
+        if len(services) > 1:
+            service = pick_window(services, theme_path)
+            if service is None:
+                return
+        else:
+            service = services[0]
+        path = find_dolphin_path(service)
+        win_idx = next(
+            (k for k, v in win_map.items() if v and v[0] == service), 0
+        )
+        win_tabs = [t for t in all_tabs if t.get("window_idx", 0) == win_idx]
+        deduplicate_tabs(service, path, win_tabs, cfg["PINNED_URLS"])
+        return
+
+    # ── Interactive popup mode ──────────────────────────────────────────
+    def _svc_path(tab: dict) -> tuple:
+        """Return (service, dbus_path) for the window that owns *tab*."""
+        pair = win_map.get(tab.get("window_idx", 0)) or win_map.get(0)
+        if pair:
+            return pair
+        svc = services[0]
+        return svc, find_dolphin_path(svc)
+
+    while True:
+        action, data = show_rofi(all_tabs, theme_path, cfg, n_windows=n_windows,
+                                  win_labels=win_labels)
+
+        if action is None:
+            break  # cancelled / Escape
+
+        # ── History: show picker, open selected URL in a new tab ────────
+        if action == "history":
+            has_history = (
+                HISTORY_FILE.exists()
+                and any(l.strip() for l in HISTORY_FILE.read_text(encoding="utf-8").splitlines())
+            )
+            if not has_history:
+                notify("Dolphin Tab Switcher", "No recently closed tabs in history yet.")
+                continue
+            url = show_history_rofi(theme_path)
+            if url is None:
+                continue  # user cancelled history picker — loop back
+            # Open in the first (primary) window's service.
+            pair = win_map.get(0) or (services[0], find_dolphin_path(services[0]))
+            open_in_new_tab(pair[0], pair[1], url)
+            break
+
+        if action == "switch":
+            svc, path = _svc_path(data)
+            if data.get("_synthetic"):
+                # No URL known — just bring the window to focus.
+                subprocess.run(
+                    [QDBUS, svc, path,
+                     "org.kde.dolphin.MainWindow.activateWindow", ""],
+                    capture_output=True,
+                )
+            else:
+                switch_to_url(svc, path, data["primary_url"])
+            break
+
+        elif action == "new_tab":
+            typed = data
+            if typed.startswith("~"):
+                typed = str(Path.home()) + typed[1:]
+            if not typed.startswith(("file://", "sftp://", "ssh://", "ftp://", "fish://")):
+                typed = "file://" + typed
+            # Open in the first (primary) window's service.
+            pair = win_map.get(0) or (services[0], find_dolphin_path(services[0]))
+            open_in_new_tab(pair[0], pair[1], typed)
+            break
+
+        elif action == "close":
+            # data is a list of tab dicts — one or more from -multi-select
+            skipped = 0
+            for tab in data:
+                if tab.get("_synthetic"):
+                    notify("Dolphin Tab Switcher",
+                           "This window has no tab data — "
+                           "press \u21b5 to focus it and manage its tabs directly.")
+                    continue
+                url = tab["primary_url"]
+                if url in cfg["PINNED_URLS"]:
+                    skipped += 1
+                    continue
+                svc, path = _svc_path(tab)
+                add_to_history(url)
+                close_tab(svc, path, url)
+                all_tabs = [t for t in all_tabs if t is not tab]
+            if skipped:
+                key_pin = cfg["KEY_PIN"]
+                noun = "Tab is" if skipped == 1 else f"{skipped} tabs are"
+                notify("Dolphin Tab Switcher",
+                       f"{noun} pinned — unpin first ({key_pin}).")
+            if not any(t for t in all_tabs if not t.get("_synthetic")):
+                break
+            # Loop back to show updated list
+
+        elif action == "dedup":
+            # Deduplicate within each window's tab set separately.
+            pinned = cfg["PINNED_URLS"]
+            new_all_tabs: list = []
+            total_closed = 0
+            for w_idx in range(n_windows):
+                win_tabs = [t for t in all_tabs if t.get("window_idx", 0) == w_idx]
+                pair = win_map.get(w_idx)
+                if not pair or any(t.get("_synthetic") for t in win_tabs):
+                    new_all_tabs.extend(win_tabs)  # keep synthetic entries unchanged
+                    continue
+                svc, path = pair
+                seen: dict = {}
+                to_close: list = []
+                keep: list = []
+                for tab in win_tabs:
+                    url = tab["primary_url"]
+                    if url in pinned:
+                        keep.append(tab)
+                        continue
+                    if url in seen:
+                        to_close.append(tab)
+                    else:
+                        seen[url] = tab
+                        keep.append(tab)
+                if to_close:
+                    to_close.sort(key=lambda t: t["index"], reverse=True)
+                    for tab in to_close:
+                        add_to_history(tab["primary_url"])
+                        close_tab(svc, path, tab["primary_url"])
+                    total_closed += len(to_close)
+                new_all_tabs.extend(keep)
+            if total_closed:
+                notify(
+                    "Dolphin Tab Switcher",
+                    f"Closed {total_closed} duplicate tab{'s' if total_closed != 1 else ''}.",
+                )
+            all_tabs = new_all_tabs
+            if not all_tabs:
+                break
+            # Loop back to show updated list
+
+        elif action == "pin":
+            # data is a list of tab dicts — one or more from -multi-select
+            pinned = cfg["PINNED_URLS"]
+            n_pinned = n_unpinned = 0
+            for tab in data:
+                if tab.get("_synthetic"):
+                    continue  # can't pin a synthetic (URL-less) entry
+                url = tab["primary_url"]
+                if url in pinned:
+                    pinned.discard(url)
+                    n_unpinned += 1
+                else:
+                    pinned.add(url)
+                    n_pinned += 1
+            cfg["PINNED_URLS"] = pinned
+            save_pinned(pinned)
+            if len(data) == 1:
+                if data[0].get("_synthetic"):
+                    notify("Dolphin Tab Switcher", "Cannot pin a window with no tab data.")
+                else:
+                    label = fmt_url(data[0]["primary_url"])
+                    word  = "Pinned" if n_pinned else "Unpinned"
+                    notify("Dolphin Tab Switcher", f"{word}: {label}")
+            elif n_pinned or n_unpinned:
+                parts: list = []
+                if n_pinned:
+                    parts.append(f"pinned {n_pinned}")
+                if n_unpinned:
+                    parts.append(f"unpinned {n_unpinned}")
+                notify("Dolphin Tab Switcher",
+                       f"Toggled {len(data)} tab{'s' if len(data) != 1 else ''}: {', '.join(parts)}")
+            # Loop back to show updated list with refreshed pin markers
+
+
+if __name__ == "__main__":
+    main()
